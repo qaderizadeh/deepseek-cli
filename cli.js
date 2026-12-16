@@ -168,34 +168,83 @@ async function sendPrompt(cdp, text) {
   await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
 }
 
+async function clickContinueIfPresent(cdp) {
+  const rect = await cdp.evaluate(`(() => {
+    const btns = [...document.querySelectorAll('div[role="button"],button')];
+    const b = btns.find(el => (el.innerText || "").trim() === "Continue");
+    if (!b) return null;
+    b.scrollIntoView({ block: "center" });
+    const r = b.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  })()`);
+  if (!rect) return false;
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: rect.x, y: rect.y });
+  await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: rect.x, y: rect.y, button: "left", clickCount: 1 });
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: rect.x, y: rect.y, button: "left", clickCount: 1 });
+  return true;
+}
+
 async function waitForResponse(cdp) {
-  let lastLen = -1, stable = 0;
-  const start = Date.now();
   const before = globalThis.__beforeSnap || { count: 0, lastText: "" };
+  const start = Date.now();
+  let sawGenerating = false;
+  let lastLen = -1, stable = 0;
+  let continuations = 0;
+  const MAX_CONTINUATIONS = 5;
+
+  const readState = () => cdp.evaluate(`(() => {
+    const md = [...document.querySelectorAll('.ds-assistant-message-main-content')];
+    const last = md[md.length - 1];
+    const lastText = last ? (last.innerText || "") : "";
+    const stopBtn = [...document.querySelectorAll('div[role="button"],button')].some(b => /stop|停止|pause/i.test((b.innerText||"") + " " + (b.getAttribute('aria-label')||"")));
+    const readAlouds = document.querySelectorAll('[aria-label="Read aloud"]').length;
+    const hasContinue = [...document.querySelectorAll('div[role="button"],button')].some(b => (b.innerText || "").trim() === "Continue");
+    return { count: md.length, len: lastText.length, lastText, stopBtn, readAlouds, hasContinue };
+  })()`);
+
   while (true) {
-    await sleep(1000);
-    const st = await cdp.evaluate(`(() => {
-      const md = [...document.querySelectorAll('.ds-assistant-message-main-content')];
-      const last = md[md.length - 1];
-      const len = last ? (last.innerText || "").length : 0;
-      const lastText = last ? (last.innerText || "") : "";
-      const readAlouds = document.querySelectorAll('[aria-label="Read aloud"]').length;
-      const stopBtn = [...document.querySelectorAll('div[role="button"],button')].some(b => /stop|停止|pause/i.test((b.innerText||"") + " " + (b.getAttribute('aria-label')||"")));
-      return { count: md.length, len, lastText, readAlouds, stopBtn };
-    })()`);
+    await sleep(800);
+    const st = await readState();
 
-    // A new/updated response exists if the count grew OR the last message text changed.
-    const isNew = st.count > before.count || (st.count === before.count && st.lastText !== before.lastText);
-    const stableNow = st.len === lastLen && st.len > 0 && !st.stopBtn && st.readAlouds > 0 && isNew;
+    const generating = st.stopBtn || (st.count > 0 && st.readAlouds < st.count);
+    if (generating) { sawGenerating = true; stable = 0; lastLen = st.len; continue; }
 
-    if (stableNow) {
-      stable++;
-      if (stable >= 2) return st;
+    const changed = st.count > before.count || st.lastText !== before.lastText;
+    const idle = !st.stopBtn && (st.count === 0 || st.readAlouds >= st.count);
+
+    // If generation paused with a Continue button, click it to resume.
+    if (idle && st.hasContinue && continuations < MAX_CONTINUATIONS) {
+      const clicked = await clickContinueIfPresent(cdp);
+      if (clicked) {
+        continuations++;
+        console.log(`(continue) clicked Continue button [${continuations}/${MAX_CONTINUATIONS}]`);
+        sawGenerating = true; stable = 0; lastLen = st.len;
+        await sleep(1000);
+        continue;
+      }
+    }
+
+    if (idle && (sawGenerating || changed)) {
+      if (st.len === lastLen && st.len > 0) {
+        stable++;
+        if (stable >= 2) return st;
+      } else {
+        stable = 0;
+      }
     } else {
       stable = 0;
     }
     lastLen = st.len;
-    if (Date.now() - start > 300000) throw new Error("Response timeout (5 min)");
+
+    const elapsed = Date.now() - start;
+    if (!sawGenerating && !changed && elapsed > 20000) {
+      console.log("(warn) no generation detected after 20s; proceeding with current state)");
+      return st;
+    }
+    if (elapsed > 600000) {
+      console.log("(warn) response wait timed out after 10 min; proceeding with current state)");
+      return st;
+    }
   }
 }
 async function copyLastAnswer(cdp) {
@@ -260,7 +309,13 @@ async function main() {
       while (execCount < AUTO_EXEC_CAP) {
         const blocks = extractCodeBlocks(md);
         const execBlock = blocks.find(b => b.closed !== false && EXEC_LANGS.has(b.lang));
-        if (!execBlock) break;
+        if (!execBlock) {
+          const unclosedExec = blocks.find(b => b.closed === false && EXEC_LANGS.has(b.lang));
+          if (unclosedExec) {
+            console.log(`(warn) executable block (${unclosedExec.lang}) found but was not closed; not executed`);
+          }
+          break;
+        }
         execCount++;
         console.log(`Auto-executing first executable block (${execBlock.lang}) [${execCount}/${AUTO_EXEC_CAP}]...`);
         const res = runExecutableBlock(execBlock.content);
@@ -276,4 +331,6 @@ async function main() {
 }
 
 main().catch(e => { console.error("FATAL:", e); process.exit(1); });
+
+
 
