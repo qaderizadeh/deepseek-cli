@@ -59,16 +59,47 @@ function detectShell() {
   return null;
 }
 
-function runExecutableBlock(content) {
+function runExecutableBlock(content, lang = "") {
   const shell = detectShell();
   if (!shell) return { ran: false, reason: "no compatible shell found", stdout: "", stderr: "", exitCode: null, timedOut: false };
+
   const isWin = os.platform() === "win32";
-  const args = isWin ? ["-NoProfile", "-NonInteractive", "-Command", content] : ["-c", content];
-  const r = spawnSync(shell, args, { encoding: "utf8", maxBuffer: 50 * 1024 * 1024, timeout: EXEC_TIMEOUT_MS, env: process.env });
+  const l = (lang || "").toLowerCase();
+  const isPowerShell = isWin && (l === "powershell" || l === "pwsh" || l === "ps1" || l === "" || l === "shell");
+  const isBat = isWin && (l === "cmd" || l === "bat" || l === "batch");
+
+  const dir = path.join(os.tmpdir(), "deepseek-cli-exec");
+  fs.mkdirSync(dir, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const ext = isBat ? ".bat" : isPowerShell ? ".ps1" : ".sh";
+  const tmpFile = path.join(dir, `exec-${stamp}${ext}`);
+  const lastFile = path.join(dir, `last-exec${ext}`);
+
+  // Node-native UTF-8 write: bypasses the terminal entirely, Persian-safe.
+  fs.writeFileSync(tmpFile, content, "utf8");
+  fs.writeFileSync(lastFile, content, "utf8");
+
+  let args;
+  if (isBat) args = ["/c", tmpFile];
+  else if (isPowerShell) args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", tmpFile];
+  else args = [tmpFile];
+
+  let finalShell = shell;
+  let finalArgs = args;
+  if (!isWin && shell !== "/bin/bash" && shell !== "/bin/zsh" && shell !== "/bin/sh") {
+    finalArgs = ["-c", content];
+  } else if (isWin && !isPowerShell && !isBat) {
+    // non-powershell lang on Windows (e.g. bash) -> fall back to running through detected shell with -c
+    finalArgs = ["-NoProfile", "-NonInteractive", "-Command", content];
+  }
+
+  const r = spawnSync(finalShell, finalArgs, { encoding: "utf8", maxBuffer: 50 * 1024 * 1024, timeout: EXEC_TIMEOUT_MS, env: process.env });
   const timedOut = !!(r.error && r.error.code === "ETIMEDOUT");
   return {
     ran: true,
-    shell,
+    shell: finalShell,
+    file: tmpFile,
+    lastFile,
     stdout: r.stdout || "",
     stderr: r.stderr || "",
     exitCode: r.status,
@@ -76,7 +107,6 @@ function runExecutableBlock(content) {
     error: r.error ? (r.error.message || String(r.error)) : null,
   };
 }
-
 function buildExecFeedback(block, res) {
   const parts = [];
   parts.push("I ran the first executable code block from your previous response. Here is the result:");
@@ -88,7 +118,7 @@ function buildExecFeedback(block, res) {
     parts.push("Execution skipped: " + res.reason);
     return parts.join("\n");
   }
-  parts.push("Shell: " + res.shell);
+  parts.push("Shell: " + res.shell); if (res.file) parts.push("Script file: " + res.file);
   parts.push("Exit code: " + (res.exitCode === null ? "null" : res.exitCode));
   if (res.timedOut) parts.push("TIMED OUT after " + (EXEC_TIMEOUT_MS / 1000) + "s (killed).");
   if (res.error) parts.push("Error: " + res.error);
@@ -318,8 +348,8 @@ async function main() {
         }
         execCount++;
         console.log(`Auto-executing first executable block (${execBlock.lang}) [${execCount}/${AUTO_EXEC_CAP}]...`);
-        const res = runExecutableBlock(execBlock.content);
-        console.log("Exit:", res.exitCode, res.timedOut ? "(TIMED OUT)" : "");
+        const res = runExecutableBlock(execBlock.content, execBlock.lang);
+        console.log("Executed file:", res.file); console.log("Exit:", res.exitCode, res.timedOut ? "(TIMED OUT)" : "");
         if (res.stdout) console.log("--- STDOUT ---\n" + res.stdout);
         if (res.stderr) console.log("--- STDERR ---\n" + res.stderr);
         const feedback = buildExecFeedback(execBlock, res);
@@ -331,6 +361,7 @@ async function main() {
 }
 
 main().catch(e => { console.error("FATAL:", e); process.exit(1); });
+
 
 
 
