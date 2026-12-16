@@ -19,3 +19,10 @@ Minimal CLI to chat with chat.deepseek.com through Microsoft Edge over CDP (port
 4. Type a prompt and hit Enter. Commands: `back` (conversation picker), `exit` (quit).
 
 The first time, log in manually in the Edge window; the CLI waits until you're logged in.
+
+## Auto-exec
+After printing a response, the CLI scans it for fenced code blocks whose language is executable
+(`sh, bash, zsh, fish, shell, powershell, pwsh, ps1, cmd, bat, batch`). It runs the **first** such
+block through the detected shell (pwsh/powershell on Windows, bash/zsh/sh elsewhere) with a 60s
+timeout, then automatically sends stdout/stderr/exit-status/timed-out info back as the next prompt.
+This repeats up to 15 times until a response contains no executable block.
