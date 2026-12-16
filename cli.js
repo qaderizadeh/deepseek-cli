@@ -153,7 +153,11 @@ async function clickNewChat(cdp) { await realClickSelector(cdp, `document.queryS
 async function clickConversation(cdp, href) { await realClickSelector(cdp, `document.querySelector('a[href="${href}"]')`); await sleep(2500); }
 
 async function sendPrompt(cdp, text) {
-  globalThis.__beforeAssistantCount = await cdp.evaluate(`document.querySelectorAll('.ds-assistant-message-main-content').length`);
+  globalThis.__beforeSnap = await cdp.evaluate(`(() => {
+    const md = [...document.querySelectorAll('.ds-assistant-message-main-content')];
+    const last = md[md.length - 1];
+    return { count: md.length, lastText: last ? (last.innerText || "") : "" };
+  })()`);
   await cdp.evaluate(`(() => { const ta = document.querySelector('textarea[placeholder="Message DeepSeek"]'); if (ta) ta.focus(); return !!ta; })()`);
   await cdp.evaluate(`(() => { const ta = document.querySelector('textarea[placeholder="Message DeepSeek"]'); if (ta) ta.select(); return true; })()`);
   await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 });
@@ -165,26 +169,35 @@ async function sendPrompt(cdp, text) {
 }
 
 async function waitForResponse(cdp) {
-  let lastLen = -1, stable = 0; const start = Date.now();
+  let lastLen = -1, stable = 0;
+  const start = Date.now();
+  const before = globalThis.__beforeSnap || { count: 0, lastText: "" };
   while (true) {
     await sleep(1000);
     const st = await cdp.evaluate(`(() => {
       const md = [...document.querySelectorAll('.ds-assistant-message-main-content')];
       const last = md[md.length - 1];
       const len = last ? (last.innerText || "").length : 0;
+      const lastText = last ? (last.innerText || "") : "";
       const readAlouds = document.querySelectorAll('[aria-label="Read aloud"]').length;
-      const stopBtn = [...document.querySelectorAll('div[role="button"]')].some(b => /stop/i.test(b.innerText||"") || /stop/i.test(b.getAttribute('aria-label')||""));
-      return { count: md.length, len, readAlouds, stopBtn };
+      const stopBtn = [...document.querySelectorAll('div[role="button"],button')].some(b => /stop|停止|pause/i.test((b.innerText||"") + " " + (b.getAttribute('aria-label')||"")));
+      return { count: md.length, len, lastText, readAlouds, stopBtn };
     })()`);
-    const need = (globalThis.__beforeAssistantCount || 0) + 1;
-    if (st.count >= need && st.len === lastLen && st.len > 0 && !st.stopBtn && st.readAlouds > 0) {
-      stable++; if (stable >= 2) return st;
-    } else stable = 0;
+
+    // A new/updated response exists if the count grew OR the last message text changed.
+    const isNew = st.count > before.count || (st.count === before.count && st.lastText !== before.lastText);
+    const stableNow = st.len === lastLen && st.len > 0 && !st.stopBtn && st.readAlouds > 0 && isNew;
+
+    if (stableNow) {
+      stable++;
+      if (stable >= 2) return st;
+    } else {
+      stable = 0;
+    }
     lastLen = st.len;
-    if (Date.now() - start > 180000) throw new Error("Response timeout");
+    if (Date.now() - start > 300000) throw new Error("Response timeout (5 min)");
   }
 }
-
 async function copyLastAnswer(cdp) {
   setClipboard("__SENTINEL__");
   const rect = await cdp.evaluate(`(() => {
@@ -263,3 +276,4 @@ async function main() {
 }
 
 main().catch(e => { console.error("FATAL:", e); process.exit(1); });
+
