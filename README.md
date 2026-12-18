@@ -30,12 +30,24 @@ The first time, log in manually in the browser window; the CLI waits until you a
 - `DEEPSEEK_PROFILE_DIR` - override the browser profile directory (default: `./edge-profile` next to `cli.js`).
 
 ## Clipboard
-The CLI reads/writes the system clipboard to fetch the last answer:
+The CLI reads and writes the system clipboard to fetch the last answer.
+It first tries the **browser page's own `navigator.clipboard`** through CDP
+(`Runtime.evaluate` with a user gesture, with `Browser.grantPermissions` for
+the origin). This works uniformly on Windows / macOS / Linux and needs no
+extra tools, so on Debian you no longer need `xclip` / `xsel` / `wl-clipboard`.
+External tools are only used as a fallback if the browser clipboard call fails:
 - Windows: `powershell` (`Get-Clipboard` / `Set-Clipboard`)
 - macOS: `pbpaste` / `pbcopy`
 - Linux: `wl-paste` / `wl-copy` (Wayland), otherwise `xclip`, otherwise `xsel`
 
-Install one of those on Linux (`wl-clipboard`, `xclip`, or `xsel`); otherwise the answer copy step will fail.
+## Encoding
+- `.ps1` temp files are written with a UTF-8 BOM (needed by Windows PowerShell 5
+  to read Unicode correctly); `.bat` files get `@chcp 65001 >nul` at the top;
+  PowerShell invocations force `[Console]::OutputEncoding = UTF8`.
+- On POSIX, if `LANG`/`LC_ALL`/`LC_CTYPE` do not indicate UTF-8, `LANG=C.UTF-8`
+  is set for the spawned command so child output stays UTF-8.
+- `console.log` always writes UTF-8; if your terminal is not UTF-8, non-ASCII
+  may still render as `?`. Set `LANG=C.UTF-8` (or your terminal to UTF-8).
 
 ## Auto-exec
 After printing a response, the CLI scans it for fenced code blocks whose language is executable

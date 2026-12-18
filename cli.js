@@ -37,7 +37,7 @@ function firstExisting(list) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Clipboard (Windows / macOS / Linux)                                 */
+/* Clipboard: CDP (browser navigator.clipboard) primary + fallback     */
 /* ------------------------------------------------------------------ */
 
 let CLIP = null;
@@ -47,7 +47,8 @@ function clipboardTools() {
   const t = { read: null, write: null };
   if (p === "win32") {
     const ps = firstWhich(["powershell.exe", "powershell"]) || "powershell.exe";
-    t.read = { cmd: ps, args: ["-NoProfile", "-Command", "Get-Clipboard -Raw"] };
+    // Force UTF-8 console output so Get-Clipboard -Raw never mangles Unicode.
+    t.read = { cmd: ps, args: ["-NoProfile", "-Command", "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Clipboard -Raw"] };
     t.write = { cmd: ps, kind: "ps" };
   } else if (p === "darwin") {
     t.read = { cmd: "pbpaste", args: [] };
@@ -57,7 +58,7 @@ function clipboardTools() {
     if (wl) t.read = { cmd: wl, args: ["--no-newline"] };
     else {
       const xc = which("xclip");
-      if (xc) t.read = { cmd: xc, args: ["-selection", "clipboard", "-o"] };
+      if (xc) t.read = { cmd: xc, args: ["-selection", "clipboard", "-o", "-t", "UTF8_STRING"] };
       else {
         const xs = which("xsel");
         if (xs) t.read = { cmd: xs, args: ["--clipboard", "--output"] };
@@ -78,6 +79,48 @@ function clipboardTools() {
   return t;
 }
 
+// CDP-based clipboard (primary). Uses the page's navigator.clipboard with an
+// explicit user gesture. Returns null on failure so caller can fall back.
+async function cdpReadClipboard(cdp) {
+  try {
+    const res = await cdp.evaluate(
+      `(async () => {
+        try {
+          const t = await navigator.clipboard.readText();
+          return { ok: true, text: t };
+        } catch (e) {
+          return { ok: false, error: String((e && e.message) || e) };
+        }
+      })()`,
+      { userGesture: true }
+    );
+    if (!res || !res.ok) throw new Error((res && res.error) || "unknown");
+    return typeof res.text === "string" ? res.text : "";
+  } catch (e) {
+    return null;
+  }
+}
+
+async function cdpWriteClipboard(cdp, value) {
+  try {
+    const res = await cdp.evaluate(
+      `(async () => {
+        try {
+          await navigator.clipboard.writeText(${JSON.stringify(value)});
+          return { ok: true };
+        } catch (e) {
+          return { ok: false, error: String((e && e.message) || e) };
+        }
+      })()`,
+      { userGesture: true }
+    );
+    if (!res || !res.ok) throw new Error((res && res.error) || "unknown");
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
 function readClipboard() {
   const { read } = clipboardTools();
   if (!read) return "";
@@ -90,17 +133,17 @@ function readClipboard() {
 
 function setClipboard(value) {
   const { write } = clipboardTools();
-  if (!write) { console.warn("(warn) no clipboard write tool found for this platform"); return; }
+  if (!write) return false;
   try {
     if (write.kind === "ps") {
       const b64 = Buffer.from(value, "utf8").toString("base64");
-      spawnSync(write.cmd, ["-NoProfile", "-Command", `[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64}')) | Set-Clipboard`], { encoding: "utf8", windowsHide: true });
+      const r = spawnSync(write.cmd, ["-NoProfile", "-Command", `[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64}')) | Set-Clipboard`], { encoding: "utf8", windowsHide: true });
+      return !r.error && r.status === 0;
     } else {
-      spawnSync(write.cmd, write.args || [], { input: value, encoding: "utf8", windowsHide: true });
+      const r = spawnSync(write.cmd, write.args || [], { input: value, encoding: "utf8", windowsHide: true });
+      return !r.error && r.status === 0;
     }
-  } catch (e) {
-    console.warn("(warn) setClipboard failed: " + (e.message || e));
-  }
+  } catch { return false; }
 }
 
 function ask(rl, q) { return new Promise((res) => rl.question(q, (a) => res(a))); }
@@ -135,7 +178,7 @@ function extractCodeBlocks(md) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Executable block runner (language-driven, cross-platform)           */
+/* Executable block runner (cross-platform, UTF-8 safe)                */
 /* ------------------------------------------------------------------ */
 
 function resolveRunner(lang) {
@@ -146,7 +189,18 @@ function resolveRunner(lang) {
       firstExisting([IS_WIN ? path.join(process.env.ProgramFiles || "C:\\Program Files", "PowerShell", "7", "pwsh.exe") : null]) ||
       (IS_WIN ? firstWhich(["powershell.exe", "powershell"]) : null);
     if (!exe) return { ok: false, reason: "PowerShell (pwsh/powershell) is not installed on this system." };
-    return { ok: true, kind: "ps1", exe, argsFor: (f) => ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", f] };
+    return {
+      ok: true, kind: "ps1", exe,
+      // Wrap in -Command so we force UTF-8 console output; &-invocation preserves exit code.
+      argsFor: (f) => {
+        const safe = f.replace(/'/g, "''");
+        return [
+          "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+          "-Command",
+          `[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; & '${safe}'`,
+        ];
+      },
+    };
   }
 
   if (l === "cmd" || l === "bat" || l === "batch") {
@@ -189,16 +243,37 @@ function runExecutableBlock(content, lang = "") {
   const tmpFile = path.join(dir, `exec-${stamp}${ext}`);
   const lastFile = path.join(dir, `last-exec${ext}`);
 
-  // Node-native UTF-8 write: bypasses the terminal entirely, Persian-safe.
-  const body = runner.kind === "bat" ? content.replace(/\r?\n/g, "\r\n") : content;
-  fs.writeFileSync(tmpFile, body, "utf8");
-  fs.writeFileSync(lastFile, body, "utf8");
+  // Normalize content per kind.
+  let body = content;
+  if (runner.kind === "bat") {
+    body = content.replace(/\r?\n/g, "\r\n");
+    if (!/^\s*@?chcp\s+65001/i.test(body)) body = "@chcp 65001 >nul\r\n" + body;
+  }
+
+  // Write UTF-8; for .ps1 add a BOM so Windows PowerShell 5 reads Unicode correctly.
+  if (runner.kind === "ps1") {
+    const buf = Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from(body, "utf8")]);
+    fs.writeFileSync(tmpFile, buf);
+    fs.writeFileSync(lastFile, buf);
+  } else {
+    fs.writeFileSync(tmpFile, body, "utf8");
+    fs.writeFileSync(lastFile, body, "utf8");
+  }
+
+  // Ensure a UTF-8 locale on POSIX so children emit UTF-8.
+  const spawnEnv = { ...process.env };
+  if (!IS_WIN) {
+    const anyUtf8 = ["LC_ALL", "LC_CTYPE", "LANG"].some(
+      (k) => spawnEnv[k] && /utf-?8/i.test(spawnEnv[k])
+    );
+    if (!anyUtf8) spawnEnv.LANG = "C.UTF-8";
+  }
 
   const r = spawnSync(runner.exe, runner.argsFor(tmpFile), {
     encoding: "utf8",
     maxBuffer: 50 * 1024 * 1024,
     timeout: EXEC_TIMEOUT_MS,
-    env: process.env,
+    env: spawnEnv,
     windowsHide: true,
   });
 
@@ -264,7 +339,6 @@ function browserCandidates() {
     const pf = process.env.ProgramFiles || "C:\\Program Files";
     const pf86 = process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
     const local = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
-    // order: Edge -> Chromium -> Chrome
     out.push(path.join(pf86, "Microsoft", "Edge", "Application", "msedge.exe"));
     out.push(path.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"));
     out.push(path.join(local, "Chromium", "Application", "chrome.exe"));
@@ -439,7 +513,6 @@ async function waitForResponse(cdp) {
     const changed = st.count > before.count || st.lastText !== before.lastText;
     const idle = !st.stopBtn && (st.count === 0 || st.readAlouds >= st.count);
 
-    // If generation paused with a Continue button, click it to resume.
     if (idle && st.hasContinue && continuations < MAX_CONTINUATIONS) {
       const clicked = await clickContinueIfPresent(cdp);
       if (clicked) {
@@ -465,18 +538,24 @@ async function waitForResponse(cdp) {
 
     const elapsed = Date.now() - start;
     if (!sawGenerating && !changed && elapsed > 20000) {
-      console.log("(warn) no generation detected after 20s; proceeding with current state)");
+      console.log("(warn) no generation detected after 20s; proceeding with current state");
       return st;
     }
     if (elapsed > 600000) {
-      console.log("(warn) response wait timed out after 10 min; proceeding with current state)");
+      console.log("(warn) response wait timed out after 10 min; proceeding with current state");
       return st;
     }
   }
 }
 
 async function copyLastAnswer(cdp) {
-  setClipboard("__SENTINEL__");
+  // Best-effort sentinel — CDP primary, external fallback (silent if neither available).
+  const cdpWriteOk = await cdpWriteClipboard(cdp, "__SENTINEL__");
+  if (!cdpWriteOk) {
+    const { write } = clipboardTools();
+    if (write) setClipboard("__SENTINEL__");
+  }
+
   const rect = await cdp.evaluate(`(() => {
     const bars = [...document.querySelectorAll('[aria-label="Read aloud"]')];
     if (!bars.length) return null;
@@ -492,7 +571,22 @@ async function copyLastAnswer(cdp) {
   await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: rect.x, y: rect.y, button: "left", clickCount: 1 });
   await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: rect.x, y: rect.y, button: "left", clickCount: 1 });
   await sleep(600);
-  return readClipboard();
+
+  // Read: prefer CDP (page's navigator.clipboard), fall back to external tools.
+  let text = await cdpReadClipboard(cdp);
+  if (text === null) {
+    const { read } = clipboardTools();
+    if (read) text = readClipboard();
+    else {
+      console.warn("(warn) no clipboard read method available — CDP clipboard failed and no external tool found");
+      text = "";
+    }
+  }
+
+  if (text === "__SENTINEL__") {
+    console.warn("(warn) clipboard still contains sentinel — copy button may not have worked");
+  }
+  return text;
 }
 
 async function doTurn(cdp, prompt) {
@@ -536,7 +630,6 @@ async function main() {
 
       let md = await doTurn(cdp, prompt);
 
-      // auto-exec loop
       let execCount = 0;
       while (execCount < AUTO_EXEC_CAP) {
         const blocks = extractCodeBlocks(md);
