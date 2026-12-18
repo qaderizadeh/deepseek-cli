@@ -1,5 +1,5 @@
-const { listTargets, newTab, activateTarget, CDP } = require("./cdp.js");
-const { execSync, spawnSync } = require("child_process");
+const { listTargets, newTab, activateTarget, CDP, CDP_HTTP } = require("./cdp.js");
+const { spawn, spawnSync } = require("child_process");
 const readline = require("readline");
 const os = require("os");
 const fs = require("fs");
@@ -8,20 +8,107 @@ const path = require("path");
 const URL_ = "https://chat.deepseek.com";
 const AUTO_EXEC_CAP = 15;
 const EXEC_TIMEOUT_MS = 60000;
-const EXEC_LANGS = new Set(["sh","bash","zsh","fish","shell","powershell","pwsh","ps1","cmd","bat","batch"]);
-const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+const EXEC_LANGS = new Set(["sh", "bash", "zsh", "fish", "shell", "powershell", "pwsh", "ps1", "cmd", "bat", "batch"]);
+const IS_WIN = process.platform === "win32";
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/* ------------------------------------------------------------------ */
+/* Platform helpers                                                    */
+/* ------------------------------------------------------------------ */
+
+function which(exe) {
+  try {
+    const finder = IS_WIN ? "where" : "which";
+    const r = spawnSync(finder, [exe], { encoding: "utf8", windowsHide: true });
+    if (r.error || r.status !== 0) return null;
+    const first = (r.stdout || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean)[0];
+    return first || null;
+  } catch { return null; }
+}
+
+function firstWhich(list) {
+  for (const exe of list) { const w = which(exe); if (w) return w; }
+  return null;
+}
+
+function firstExisting(list) {
+  for (const p of list) { try { if (p && fs.existsSync(p)) return p; } catch {} }
+  return null;
+}
+
+/* ------------------------------------------------------------------ */
+/* Clipboard (Windows / macOS / Linux)                                 */
+/* ------------------------------------------------------------------ */
+
+let CLIP = null;
+function clipboardTools() {
+  if (CLIP) return CLIP;
+  const p = process.platform;
+  const t = { read: null, write: null };
+  if (p === "win32") {
+    const ps = firstWhich(["powershell.exe", "powershell"]) || "powershell.exe";
+    t.read = { cmd: ps, args: ["-NoProfile", "-Command", "Get-Clipboard -Raw"] };
+    t.write = { cmd: ps, kind: "ps" };
+  } else if (p === "darwin") {
+    t.read = { cmd: "pbpaste", args: [] };
+    t.write = { cmd: "pbcopy", kind: "stdin", args: [] };
+  } else {
+    const wl = which("wl-paste");
+    if (wl) t.read = { cmd: wl, args: ["--no-newline"] };
+    else {
+      const xc = which("xclip");
+      if (xc) t.read = { cmd: xc, args: ["-selection", "clipboard", "-o"] };
+      else {
+        const xs = which("xsel");
+        if (xs) t.read = { cmd: xs, args: ["--clipboard", "--output"] };
+      }
+    }
+    const wlc = which("wl-copy");
+    if (wlc) t.write = { cmd: wlc, kind: "stdin", args: [] };
+    else {
+      const xc = which("xclip");
+      if (xc) t.write = { cmd: xc, kind: "stdin", args: ["-selection", "clipboard"] };
+      else {
+        const xs = which("xsel");
+        if (xs) t.write = { cmd: xs, kind: "stdin", args: ["--clipboard", "--input"] };
+      }
+    }
+  }
+  CLIP = t;
+  return t;
+}
 
 function readClipboard() {
-  try { return execSync('powershell -NoProfile -Command "Get-Clipboard -Raw"', { encoding: "utf8" }); }
-  catch { return ""; }
+  const { read } = clipboardTools();
+  if (!read) return "";
+  try {
+    const r = spawnSync(read.cmd, read.args, { encoding: "utf8", windowsHide: true });
+    if (r.error || r.status !== 0) return "";
+    return r.stdout || "";
+  } catch { return ""; }
 }
-function setClipboard(v) {
-  const b64 = Buffer.from(v, "utf8").toString("base64");
-  execSync(`powershell -NoProfile -Command "[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64}')) | Set-Clipboard"`);
-}
-function ask(rl, q) { return new Promise(res => rl.question(q, a => res(a))); }
 
-// Extract fenced code blocks, handling nested backticks correctly.
+function setClipboard(value) {
+  const { write } = clipboardTools();
+  if (!write) { console.warn("(warn) no clipboard write tool found for this platform"); return; }
+  try {
+    if (write.kind === "ps") {
+      const b64 = Buffer.from(value, "utf8").toString("base64");
+      spawnSync(write.cmd, ["-NoProfile", "-Command", `[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64}')) | Set-Clipboard`], { encoding: "utf8", windowsHide: true });
+    } else {
+      spawnSync(write.cmd, write.args || [], { input: value, encoding: "utf8", windowsHide: true });
+    }
+  } catch (e) {
+    console.warn("(warn) setClipboard failed: " + (e.message || e));
+  }
+}
+
+function ask(rl, q) { return new Promise((res) => rl.question(q, (a) => res(a))); }
+
+/* ------------------------------------------------------------------ */
+/* Fenced code block extraction                                        */
+/* ------------------------------------------------------------------ */
+
 function extractCodeBlocks(md) {
   const lines = md.split(/\r?\n/);
   const blocks = [];
@@ -47,57 +134,78 @@ function extractCodeBlocks(md) {
   return blocks;
 }
 
-function detectShell() {
-  const platform = os.platform();
-  const candidates = platform === "win32"
-    ? ["pwsh.exe", "powershell.exe"]
-    : ["/bin/bash", "/bin/zsh", "/bin/sh"];
-  for (const shell of candidates) {
-    const r = spawnSync(shell, platform === "win32" ? ["-NoProfile", "-Command", ""] : ["-c", "true"], { encoding: "utf8" });
-    if (!r.error && r.status === 0) return shell;
+/* ------------------------------------------------------------------ */
+/* Executable block runner (language-driven, cross-platform)           */
+/* ------------------------------------------------------------------ */
+
+function resolveRunner(lang) {
+  const l = (lang || "").toLowerCase();
+
+  if (l === "powershell" || l === "pwsh" || l === "ps1") {
+    const exe = firstWhich(["pwsh", "pwsh.exe"]) ||
+      firstExisting([IS_WIN ? path.join(process.env.ProgramFiles || "C:\\Program Files", "PowerShell", "7", "pwsh.exe") : null]) ||
+      (IS_WIN ? firstWhich(["powershell.exe", "powershell"]) : null);
+    if (!exe) return { ok: false, reason: "PowerShell (pwsh/powershell) is not installed on this system." };
+    return { ok: true, kind: "ps1", exe, argsFor: (f) => ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", f] };
   }
-  return null;
+
+  if (l === "cmd" || l === "bat" || l === "batch") {
+    if (!IS_WIN) return { ok: false, reason: "cmd/bat blocks can only be executed on Windows." };
+    const exe = firstWhich(["cmd.exe", "cmd"]);
+    if (!exe) return { ok: false, reason: "cmd.exe not found." };
+    return { ok: true, kind: "bat", exe, argsFor: (f) => ["/c", f] };
+  }
+
+  if (l === "fish") {
+    const exe = firstWhich(["fish", "fish.exe"]);
+    if (!exe) return { ok: false, reason: "fish shell is not installed on this system." };
+    return { ok: true, kind: "sh", exe, argsFor: (f) => [f] };
+  }
+
+  if (l === "sh" || l === "bash" || l === "zsh" || l === "shell" || l === "") {
+    if (IS_WIN) {
+      const bash = firstWhich(["bash.exe", "bash"]);
+      if (!bash) return { ok: false, reason: "No POSIX shell (bash) found on Windows. Install Git Bash or WSL, or use powershell code blocks." };
+      return { ok: true, kind: "sh", exe: bash, argsFor: (f) => [f.replace(/\\/g, "/")] };
+    }
+    const exe = firstWhich(["bash", "zsh", "sh"]);
+    if (!exe) return { ok: false, reason: "No POSIX shell (bash/zsh/sh) found." };
+    return { ok: true, kind: "sh", exe, argsFor: (f) => [f] };
+  }
+
+  return { ok: false, reason: `Unsupported executable language: "${lang}"` };
 }
 
 function runExecutableBlock(content, lang = "") {
-  const shell = detectShell();
-  if (!shell) return { ran: false, reason: "no compatible shell found", stdout: "", stderr: "", exitCode: null, timedOut: false };
-
-  const isWin = os.platform() === "win32";
-  const l = (lang || "").toLowerCase();
-  const isPowerShell = isWin && (l === "powershell" || l === "pwsh" || l === "ps1" || l === "" || l === "shell");
-  const isBat = isWin && (l === "cmd" || l === "bat" || l === "batch");
+  const runner = resolveRunner(lang);
+  if (!runner.ok) {
+    return { ran: false, reason: runner.reason, stdout: "", stderr: "", exitCode: null, timedOut: false };
+  }
 
   const dir = path.join(os.tmpdir(), "deepseek-cli-exec");
   fs.mkdirSync(dir, { recursive: true });
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-  const ext = isBat ? ".bat" : isPowerShell ? ".ps1" : ".sh";
+  const ext = runner.kind === "bat" ? ".bat" : runner.kind === "ps1" ? ".ps1" : ".sh";
   const tmpFile = path.join(dir, `exec-${stamp}${ext}`);
   const lastFile = path.join(dir, `last-exec${ext}`);
 
   // Node-native UTF-8 write: bypasses the terminal entirely, Persian-safe.
-  fs.writeFileSync(tmpFile, content, "utf8");
-  fs.writeFileSync(lastFile, content, "utf8");
+  const body = runner.kind === "bat" ? content.replace(/\r?\n/g, "\r\n") : content;
+  fs.writeFileSync(tmpFile, body, "utf8");
+  fs.writeFileSync(lastFile, body, "utf8");
 
-  let args;
-  if (isBat) args = ["/c", tmpFile];
-  else if (isPowerShell) args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", tmpFile];
-  else args = [tmpFile];
+  const r = spawnSync(runner.exe, runner.argsFor(tmpFile), {
+    encoding: "utf8",
+    maxBuffer: 50 * 1024 * 1024,
+    timeout: EXEC_TIMEOUT_MS,
+    env: process.env,
+    windowsHide: true,
+  });
 
-  let finalShell = shell;
-  let finalArgs = args;
-  if (!isWin && shell !== "/bin/bash" && shell !== "/bin/zsh" && shell !== "/bin/sh") {
-    finalArgs = ["-c", content];
-  } else if (isWin && !isPowerShell && !isBat) {
-    // non-powershell lang on Windows (e.g. bash) -> fall back to running through detected shell with -c
-    finalArgs = ["-NoProfile", "-NonInteractive", "-Command", content];
-  }
-
-  const r = spawnSync(finalShell, finalArgs, { encoding: "utf8", maxBuffer: 50 * 1024 * 1024, timeout: EXEC_TIMEOUT_MS, env: process.env });
   const timedOut = !!(r.error && r.error.code === "ETIMEDOUT");
   return {
     ran: true,
-    shell: finalShell,
+    shell: runner.exe,
     file: tmpFile,
     lastFile,
     stdout: r.stdout || "",
@@ -107,6 +215,7 @@ function runExecutableBlock(content, lang = "") {
     error: r.error ? (r.error.message || String(r.error)) : null,
   };
 }
+
 function buildExecFeedback(block, res) {
   const parts = [];
   parts.push("I ran the first executable code block from your previous response. Here is the result:");
@@ -116,6 +225,8 @@ function buildExecFeedback(block, res) {
   parts.push("");
   if (!res.ran) {
     parts.push("Execution skipped: " + res.reason);
+    parts.push("");
+    parts.push("Continue based on this. If a command is needed, include it in an executable code block that is portable to this platform.");
     return parts.join("\n");
   }
   parts.push("Shell: " + res.shell); if (res.file) parts.push("Script file: " + res.file);
@@ -131,14 +242,100 @@ function buildExecFeedback(block, res) {
   return parts.join("\n");
 }
 
+/* ------------------------------------------------------------------ */
+/* Browser detection / launch                                          */
+/* ------------------------------------------------------------------ */
+
+async function cdpAlive(timeoutMs = 800) {
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    const r = await fetch(`${CDP_HTTP}/json/version`, { signal: ctrl.signal });
+    clearTimeout(timer);
+    return r.ok;
+  } catch { return false; }
+}
+
+function browserCandidates() {
+  const out = [];
+  if (process.env.DEEPSEEK_BROWSER) out.push(process.env.DEEPSEEK_BROWSER);
+
+  if (IS_WIN) {
+    const pf = process.env.ProgramFiles || "C:\\Program Files";
+    const pf86 = process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
+    const local = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+    // order: Edge -> Chromium -> Chrome
+    out.push(path.join(pf86, "Microsoft", "Edge", "Application", "msedge.exe"));
+    out.push(path.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"));
+    out.push(path.join(local, "Chromium", "Application", "chrome.exe"));
+    out.push(path.join(pf, "Chromium", "Application", "chrome.exe"));
+    out.push(path.join(pf, "Google", "Chrome", "Application", "chrome.exe"));
+    out.push(path.join(pf86, "Google", "Chrome", "Application", "chrome.exe"));
+    out.push(path.join(local, "Google", "Chrome", "Application", "chrome.exe"));
+  } else if (process.platform === "darwin") {
+    const home = os.homedir();
+    out.push("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge");
+    out.push("/Applications/Chromium.app/Contents/MacOS/Chromium");
+    out.push("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+    out.push(path.join(home, "Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"));
+    out.push(path.join(home, "Applications/Chromium.app/Contents/MacOS/Chromium"));
+    out.push(path.join(home, "Applications/Google Chrome.app/Contents/MacOS/Google Chrome"));
+  } else {
+    for (const name of ["microsoft-edge", "microsoft-edge-stable", "chromium", "chromium-browser", "google-chrome", "google-chrome-stable"]) {
+      const w = which(name);
+      if (w) out.push(w);
+    }
+  }
+  return out.filter((p) => { try { return p && fs.existsSync(p); } catch { return false; } });
+}
+
+async function ensureBrowser() {
+  if (await cdpAlive()) {
+    console.log("Browser already listening on CDP port 9222.");
+    return;
+  }
+  const exe = browserCandidates()[0];
+  if (!exe) {
+    throw new Error("No Chromium-based browser found (Edge/Chromium/Chrome). Set DEEPSEEK_BROWSER to the browser executable path.");
+  }
+  const profileDir = process.env.DEEPSEEK_PROFILE_DIR || path.join(__dirname, "edge-profile");
+  fs.mkdirSync(profileDir, { recursive: true });
+
+  const args = [
+    "--remote-debugging-port=9222",
+    `--user-data-dir=${profileDir}`,
+    "--no-first-run",
+    "--no-default-browser-check",
+  ];
+
+  console.log("Launching browser: " + exe);
+  const child = spawn(exe, args, { detached: true, stdio: "ignore" });
+  child.unref();
+
+  const deadline = Date.now() + 30000;
+  while (Date.now() < deadline) {
+    await sleep(500);
+    if (await cdpAlive()) {
+      console.log("Browser ready on port 9222.");
+      return;
+    }
+  }
+  throw new Error("Browser did not expose CDP on port 9222 within 30s. If that browser is already running without --remote-debugging-port, close it and retry, or set DEEPSEEK_BROWSER / launch manually.");
+}
+
+/* ------------------------------------------------------------------ */
+/* DeepSeek UI automation                                              */
+/* ------------------------------------------------------------------ */
+
 async function connectTab() {
+  await ensureBrowser();
   let targets = await listTargets();
-  let page = targets.find(t => t.type === "page" && t.url.startsWith(URL_));
+  let page = targets.find((t) => t.type === "page" && t.url.startsWith(URL_));
   if (!page) { console.log("Opening chat.deepseek.com ..."); page = await newTab(URL_); await sleep(4000); }
   else { await activateTarget(page.id); }
   const cdp = new CDP(page.webSocketDebuggerUrl);
   await cdp.connect();
-  await cdp.send("Page.bringToFront").catch(()=>{});
+  await cdp.send("Page.bringToFront").catch(() => {});
   try { await cdp.send("Browser.grantPermissions", { origin: "https://chat.deepseek.com", permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"] }); } catch {}
   return cdp;
 }
@@ -146,7 +343,7 @@ async function connectTab() {
 async function ensureLoggedIn(cdp) {
   const url = await cdp.evaluate(`location.href`);
   if (url.includes("/sign_in")) {
-    console.log("\n>>> You are NOT logged in. Please log in manually in the Edge window.");
+    console.log("\n>>> You are NOT logged in. Please log in manually in the browser window.");
     while (true) {
       await sleep(2000);
       const u = await cdp.evaluate(`location.href`);
@@ -277,6 +474,7 @@ async function waitForResponse(cdp) {
     }
   }
 }
+
 async function copyLastAnswer(cdp) {
   setClipboard("__SENTINEL__");
   const rect = await cdp.evaluate(`(() => {
@@ -306,6 +504,10 @@ async function doTurn(cdp, prompt) {
   console.log("\n=== Assistant ===\n" + md.trim() + "\n=================\n");
   return md;
 }
+
+/* ------------------------------------------------------------------ */
+/* Main loop                                                           */
+/* ------------------------------------------------------------------ */
 
 async function main() {
   const cdp = await connectTab();
@@ -338,9 +540,9 @@ async function main() {
       let execCount = 0;
       while (execCount < AUTO_EXEC_CAP) {
         const blocks = extractCodeBlocks(md);
-        const execBlock = blocks.find(b => b.closed !== false && EXEC_LANGS.has(b.lang));
+        const execBlock = blocks.find((b) => b.closed !== false && EXEC_LANGS.has(b.lang));
         if (!execBlock) {
-          const unclosedExec = blocks.find(b => b.closed === false && EXEC_LANGS.has(b.lang));
+          const unclosedExec = blocks.find((b) => b.closed === false && EXEC_LANGS.has(b.lang));
           if (unclosedExec) {
             console.log(`(warn) executable block (${unclosedExec.lang}) found but was not closed; not executed`);
           }
@@ -349,9 +551,13 @@ async function main() {
         execCount++;
         console.log(`Auto-executing first executable block (${execBlock.lang}) [${execCount}/${AUTO_EXEC_CAP}]...`);
         const res = runExecutableBlock(execBlock.content, execBlock.lang);
-        console.log("Executed file:", res.file); console.log("Exit:", res.exitCode, res.timedOut ? "(TIMED OUT)" : "");
-        if (res.stdout) console.log("--- STDOUT ---\n" + res.stdout);
-        if (res.stderr) console.log("--- STDERR ---\n" + res.stderr);
+        if (res.ran) {
+          console.log("Executed file:", res.file); console.log("Exit:", res.exitCode, res.timedOut ? "(TIMED OUT)" : "");
+          if (res.stdout) console.log("--- STDOUT ---\n" + res.stdout);
+          if (res.stderr) console.log("--- STDERR ---\n" + res.stderr);
+        } else {
+          console.log("Skipped:", res.reason);
+        }
         const feedback = buildExecFeedback(execBlock, res);
         md = await doTurn(cdp, feedback);
       }
@@ -360,8 +566,4 @@ async function main() {
   }
 }
 
-main().catch(e => { console.error("FATAL:", e); process.exit(1); });
-
-
-
-
+main().catch((e) => { console.error("FATAL:", e); process.exit(1); });
